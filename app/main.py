@@ -15,6 +15,7 @@ import time
 import uuid
 from typing import Literal
 
+import openai
 from fastapi import FastAPI, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,6 +33,30 @@ from app.upstream import (
 
 settings = get_settings()
 logger = logging.getLogger("llm_router")
+
+
+def _chain_has_upstream(exc: BaseException) -> bool:
+    """Есть ли в цепочке ошибка OpenAI SDK (её текст содержит тело апстрима)."""
+    stack: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, openai.APIError):
+            return True
+        stack.append(current.__cause__)
+        if not current.__suppress_context__:
+            stack.append(current.__context__)
+    return False
+
+
+def _log_side_failure(message: str, exc: BaseException, *args: object) -> None:
+    if _chain_has_upstream(exc):
+        logger.error(message + " (%s)", *args, type(exc).__name__)
+    else:
+        logger.exception(message, *args)
 
 app = FastAPI(title="llm-router")
 
@@ -130,11 +155,10 @@ async def _safe_log(
             latency_ms=latency_ms,
         )
     except Exception as exc:
-        # Без traceback: он сцеплен с ошибкой апстрима и может содержать её тело.
-        logger.error(
-            "Не удалось записать request_log (request_id=%s, %s)",
+        _log_side_failure(
+            "Не удалось записать request_log (request_id=%s)",
+            exc,
             request_id,
-            type(exc).__name__,
         )
 
 
@@ -319,10 +343,10 @@ async def v1_complete_stream(
                 if chunk.delta:
                     yield _sse({"request_id": request_id, "delta": chunk.delta})
         except Exception as exc:
-            logger.error(
-                "Необработанная ошибка в event_source (request_id=%s, %s)",
+            _log_side_failure(
+                "Необработанная ошибка в event_source (request_id=%s)",
+                exc,
                 request_id,
-                type(exc).__name__,
             )
             yield _sse({"request_id": request_id, "error": True, "error_code": "STREAM_INTERRUPTED"})
 

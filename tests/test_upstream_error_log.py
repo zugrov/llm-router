@@ -98,9 +98,9 @@ def _upstream_502_with_body(payload: dict):
 def _assert_log_has_no_secret(caplog: pytest.LogCaptureFixture, secret: str) -> None:
     parts = [caplog.text]
     for record in caplog.records:
-        assert record.exc_info is None
         if record.exc_text:
             parts.append(record.exc_text)
+            assert secret not in record.exc_text
     assert secret not in "\n".join(parts)
 
 
@@ -388,6 +388,102 @@ class TestAssignAndLongTokens:
         result = redact_error_body(body)
         assert S not in result
         assert "user:[REDACTED]@" in result
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            f"api_key => {S}",
+            f"api_key := {S}",
+            f"api_key:\n  - {S}",
+        ],
+        ids=["arrow", "colon_equals", "yaml_list"],
+    )
+    def test_b1_other_separators(self, body: str):
+        assert S not in redact_error_body(body)
+
+    def test_b2_random_keys_leave_no_fragment(self):
+        import base64
+        import random
+
+        rng = random.Random(12345)
+        keys: list[str] = []
+        for _ in range(1000):
+            raw = bytes(rng.getrandbits(8) for _ in range(rng.randint(24, 64)))
+            kind = rng.randrange(3)
+            if kind == 0:
+                keys.append(raw.hex())
+            elif kind == 1:
+                keys.append(base64.b64encode(raw).decode("ascii"))
+            else:
+                keys.append(base64.urlsafe_b64encode(raw).decode("ascii"))
+        for key in keys:
+            for body in (f"opaque {key} end", json.dumps({"credential": key})):
+                result = redact_error_body(body)
+                for offset in range(0, len(key) - 7):
+                    assert key[offset:offset + 8] not in result
+
+    def test_b3_partial_token_dropped_before_mask(self):
+        from app.log import REDACT_INPUT_LIMIT
+
+        secret = "q" * 40
+        body = ("word " * 816) + secret
+        assert body.find(secret) < REDACT_INPUT_LIMIT
+        assert body.find(secret) + len(secret) > REDACT_INPUT_LIMIT
+        assert "qqqqqqqq" not in redact_error_body(body)
+
+    def test_b3_patterns_and_redact_1mb_are_fast(self):
+        import time
+
+        from app.log import (
+            _API_KEY_HEADER_RE,
+            _ASSIGN_SECRET_RE,
+            _AUTH_HEADER_RE,
+            _BEARER_RE,
+            _COOKIE_PAIR_RE,
+            _COOKIE_RE,
+            _JSON_ESC_SECRET_RE,
+            _JSON_SECRET_RE,
+            _JWT_RE,
+            _LONG_KEY_RE,
+            _SK_RE,
+            _URL_USERINFO_RE,
+            _X_API_KEY_RE,
+        )
+
+        million = 1_000_000
+        pattern_inputs = [
+            ("cookie_pair", _COOKIE_PAIR_RE, "Cookie: " + "a" * million),
+            ("cookie", _COOKIE_RE, "Cookie: " + "a" * million),
+            ("url_userinfo", _URL_USERINFO_RE, "http://u:" * (million // 9 + 1)),
+            ("assign", _ASSIGN_SECRET_RE, "api_key" * (million // 7 + 1)),
+            ("json", _JSON_SECRET_RE, '"api_key"' + (" " * million)),
+            ("json_escaped", _JSON_ESC_SECRET_RE, '\\"api_key\\"' + "a" * million),
+            ("auth", _AUTH_HEADER_RE, "Authorization: " + "a" * million),
+            ("x_api_key", _X_API_KEY_RE, "x-api-key: " + "a" * million),
+            ("api_key_header", _API_KEY_HEADER_RE, "api-key: " + "a" * million),
+            ("bearer", _BEARER_RE, "Bearer " + "a" * million),
+            ("sk", _SK_RE, "sk-" + "a" * million),
+            ("jwt", _JWT_RE, "eyJ" + "a" * million),
+            ("long_key", _LONG_KEY_RE, "a" * million),
+        ]
+        for name, pattern, text in pattern_inputs:
+            assert len(text) >= million, name
+            started = time.perf_counter()
+            pattern.sub("", text)
+            elapsed = time.perf_counter() - started
+            assert elapsed < 0.5, f"{name} {elapsed:.3f}s"
+        bodies = [
+            "Cookie: " + "a" * million,
+            "http://u:" * (million // 9 + 1),
+            "a" * million,
+            "api_key" * (million // 7 + 1),
+            '"api_key"' + (" " * million),
+        ]
+        for body in bodies:
+            started = time.perf_counter()
+            redact_error_body(body)
+            elapsed = time.perf_counter() - started
+            assert elapsed < 0.5, f"redact {elapsed:.3f}s"
 
 
 class TestUpstreamErrorLog:
@@ -725,6 +821,8 @@ class TestUpstreamErrorLog:
         assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
         assert S not in resp.text
         _assert_log_has_no_secret(caplog, S)
+        assert "request_id=req-redact-boom" in caplog.text
+        assert "upstream_status=502" in caplog.text
 
     @pytest.mark.asyncio
     async def test_w1_redact_failure_stream_hides_body(self, client, caplog):
@@ -820,3 +918,56 @@ class TestUpstreamErrorLog:
         assert '"error_code": "MODEL_UNAVAILABLE"' in streamed
         assert S not in streamed
         _assert_log_has_no_secret(caplog, S)
+
+    @pytest.mark.asyncio
+    async def test_runtime_error_in_stream_logs_traceback(self, client, caplog):
+        async def boom(*_args, **_kwargs):
+            raise RuntimeError("plain-boom")
+            yield None
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.main.stream_complete", boom):
+                async with client.stream(
+                    "POST",
+                    "/v1/complete/stream",
+                    json={
+                        "project": "grill",
+                        "task_type": "chat",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                    },
+                    headers=AUTH_HEADERS,
+                ) as resp:
+                    assert resp.status_code == 200
+                    streamed = "".join([chunk async for chunk in resp.aiter_text()])
+        assert "STREAM_INTERRUPTED" in streamed
+        assert "plain-boom" in caplog.text
+        assert "Traceback" in caplog.text
+        assert any(record.exc_info for record in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_upstream_502_does_not_log_traceback(self, client, caplog):
+        caplog.set_level(logging.DEBUG)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        with patch("app.upstream._client") as mock_client:
+            mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+            resp = await client.post(
+                "/v1/complete",
+                json={
+                    "project": "cfo-autopilot",
+                    "task_type": "extraction",
+                    "system": "system",
+                    "prompt": "p",
+                    "max_tokens": 16,
+                },
+                headers=AUTH_HEADERS,
+            )
+        assert resp.status_code == 502
+        _assert_log_has_no_secret(caplog, S)
+        assert "Error code: 502" not in caplog.text
+

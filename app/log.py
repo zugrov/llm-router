@@ -27,6 +27,8 @@ logger = logging.getLogger("llm_router")
 
 # Тело ошибки в логе: после маскирования секретов оставляем не больше этого.
 ERROR_BODY_LIMIT = 500
+# До регулярных выражений обрезаем вход: иначе длинное тело блокирует event loop.
+REDACT_INPUT_LIMIT = 4096
 REDACTED = "[REDACTED]"
 
 # Короче этого порога секрет из конфига не вырезаем подстрокой: иначе значение
@@ -37,58 +39,64 @@ _MIN_CONFIG_SECRET_LENGTH = 8
 # Префикс не длиннее 64: иначе [\w-]* на большом тексте даёт квадратичный поиск.
 _SECRET_SUFFIX = "authorization|password|secret|token|key"
 _SECRET_NAME = rf"[A-Za-z0-9_-]{{0,64}}(?:{_SECRET_SUFFIX})"
-_JSON_VALUE = r'(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)'
+# Повторы ограничены: неограниченный * перед несовпавшим хвостом даёт O(n^2).
+_JSON_VALUE = r'(?:"[^"\\]{1,512}"|-?\d{1,32}(?:\.\d{1,8})?)'
 _JSON_SECRET_RE = re.compile(
-    rf'"(?P<key>{_SECRET_NAME})"\s*:\s*{_JSON_VALUE}',
+    rf'"(?P<key>{_SECRET_NAME})"[ \t]{{0,16}}:[ \t]{{0,16}}{_JSON_VALUE}',
     re.IGNORECASE,
 )
 # То же поле, когда JSON экранирован внутри строки: \"api_key\": \"...\".
 _JSON_ESC_SECRET_RE = re.compile(
-    rf'\\"(?P<key>{_SECRET_NAME})\\"\s*:\s*'
-    rf'(?:\\"(?:[^"\\]|\\.)*\\"|\d+(?:\.\d+)?)',
+    rf'\\"(?P<key>{_SECRET_NAME})\\"\s{{0,16}}:\s{{0,16}}'
+    rf'\\"[^"\\]{{1,512}}\\"',
     re.IGNORECASE,
 )
 # Имена, которые только похожи на секрет. Короткое значение не трогаем.
 _SAFE_FIELD_NAMES = frozenset(
     {"cache_key", "idempotency_key", "stop_token", "bos_token"}
 )
-# = или : , пробелы вокруг, кавычки вокруг значения. Значение непустое:
-# пустой * оставлял api_key="секрет" как api_key=[REDACTED]"секрет".
-_ASSIGN_VALUE = (
-    r'"(?:[^"\\]|\\.)+"|\'(?:[^\'\\]|\\.)+\'|[^&#\s"\']+'
-)
+# После имени обязан встретиться = : или >. Иначе «token limit» сотрёт слово.
+# Вокруг него до 16 пробелов, кавычек и знаков =>:- . Значение — целиком.
 _ASSIGN_SECRET_RE = re.compile(
-    rf"(?<![A-Za-z0-9_-])"
+    rf"(?<![A-Za-z0-9_])"
     rf"(?P<q>')?(?P<key>{_SECRET_NAME})(?(q)')"
-    rf"(?P<sep>\s*[:=]\s*)"
-    rf"(?:{_ASSIGN_VALUE})",
+    rf"(?P<sep>(?:[ \t\r\n'\"]{{0,16}}[=:>][ \t\r\n=:>'\"-]{{0,16}}))"
+    rf"(?P<val>[A-Za-z0-9_./+=-]{{1,512}})"
+    rf"['\"]?",
     re.IGNORECASE,
 )
-# Схема необязательна: и «Authorization: Bearer …», и «Authorization: <токен>».
+# Схема необязательна: «Authorization: Bearer …» и «Authorization: <токен>».
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bAuthorization\s*:\s*)"
-    r"(?:[A-Za-z][A-Za-z0-9._+-]*\s+)?"
-    r"[^\s,\"']+"
+    r"(?i)(\bAuthorization[ \t]{0,4}:[ \t]{0,4})"
+    r"(?:[A-Za-z][A-Za-z0-9._+-]{0,32}[ \t]{1,4})?"
+    r"[^\s,\"']{1,512}"
 )
-_X_API_KEY_RE = re.compile(r"(?i)(\bx-api-key\s*:\s*)[^\s,\"']+")
-_API_KEY_HEADER_RE = re.compile(r"(?i)(\bapi-key\s*:\s*)[^\s,\"']+")
-_COOKIE_RE = re.compile(r"(?i)(\bCookie\s*:\s*)([^\r\n]*)")
-_COOKIE_PAIR_RE = re.compile(r"([^\s;=]+)=([^;\s]+)")
-# user:password@host. Длины ограничены, иначе .*:// на длинной строке квадратичен.
+_X_API_KEY_RE = re.compile(
+    r"(?i)(\bx-api-key[ \t]{0,4}:[ \t]{0,4})[^\s,\"']{1,512}"
+)
+_API_KEY_HEADER_RE = re.compile(
+    r"(?i)(\bapi-key[ \t]{0,4}:[ \t]{0,4})[^\s,\"']{1,512}"
+)
+_COOKIE_RE = re.compile(r"(?i)(\bCookie[ \t]{0,4}:[ \t]{0,4})([^\r\n]{0,4096})")
+# Левая граница, чтобы на строке без «=» не перечитывать её с каждой позиции.
+_COOKIE_PAIR_RE = re.compile(
+    r"(?<![^\s;])([^\s;=]{1,128})=([^;\s]{1,512})"
+)
+# user:password@host. Поиск якорится на «://», длины ограничены.
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]{0,16}://[^/\s:@]{1,128}:)"
-    r"([^@\s]{1,256})@"
+    r"(?<![A-Za-z0-9+.-])"
+    r"([a-zA-Z][a-zA-Z0-9+.-]{1,16}://[^/\s:@]{1,128}:)"
+    r"(?>[^@\s]{1,256})@"
 )
-# Atomic group: на длинной строке без точек не перебираем откат.
 _JWT_RE = re.compile(
-    r"(?>eyJ[A-Za-z0-9_-]+)\.(?>eyJ[A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+"
+    r"eyJ[A-Za-z0-9_-]{1,256}\.eyJ[A-Za-z0-9_-]{1,256}\.[A-Za-z0-9_-]{1,256}"
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,\"']+")
-_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}")
-# Любой токен от 32 символов. «/» не входит в класс, поэтому путь модели
-# не склеивается. Узкие исключения — в _mask_long_key.
+_BEARER_RE = re.compile(r"(?i)\bBearer[ \t]{1,4}[^\s,\"']{1,512}")
+_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,256}")
+# «/» и «=» внутри токена, иначе base64 рвётся на куски короче 32.
+# «-» в конце класса — литерал, диапазон /= не образуется.
 _LONG_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9_+=-])[A-Za-z0-9_+=-]{32,}(?![A-Za-z0-9_+=-])"
+    r"(?<![A-Za-z0-9+_/=-])[A-Za-z0-9+_/=-]{32,}(?![A-Za-z0-9+_/=-])"
 )
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -209,14 +217,50 @@ def _mask_url_userinfo(match: re.Match[str]) -> str:
     return f"{match.group(1)}{REDACTED}@"
 
 
+_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,24}")
+_CHATCMPL_RE = re.compile(r"chatcmpl-[A-Za-z0-9]{1,40}")
+
+
+def _is_model_path(token: str) -> bool:
+    """Путь модели: несколько коротких сегментов, не любой текст со слэшем."""
+    if token.count("/") < 2 or "-" not in token and "." not in token:
+        return False
+    parts = token.split("/")
+    for part in parts:
+        if _PATH_SEGMENT_RE.fullmatch(part) is None:
+            return False
+    return True
+
+
 def _mask_long_key(match: re.Match[str]) -> str:
     token = match.group(0)
-    folded = token.lower()
-    if folded in _BENIGN_LONG_TOKENS or folded.startswith("chatcmpl-"):
+    if token.lower() in _BENIGN_LONG_TOKENS:
+        return token
+    if _CHATCMPL_RE.fullmatch(token):
         return token
     if _UUID_RE.fullmatch(token):
         return token
+    if _is_model_path(token):
+        return token
     return REDACTED
+
+
+def _is_token_char(char: str) -> bool:
+    return char.isalnum() or char in "_+/=-"
+
+
+def _truncate_safely(text: str, limit: int) -> str:
+    """Обрезка не оставляет хвост токена, разрезанного ровно на границе."""
+    if len(text) <= limit:
+        return text
+    if not (_is_token_char(text[limit - 1]) and _is_token_char(text[limit])):
+        return text[:limit]
+    cut = limit
+    while cut > 0 and _is_token_char(text[cut - 1]):
+        cut -= 1
+    if cut == 0:
+        return REDACTED
+    return text[:cut]
 
 
 def redact_error_body(body: str, *, limit: int = ERROR_BODY_LIMIT) -> str:
@@ -227,7 +271,7 @@ def redact_error_body(body: str, *, limit: int = ERROR_BODY_LIMIT) -> str:
     if not body:
         return ""
 
-    redacted = body
+    redacted = _truncate_safely(body, REDACT_INPUT_LIMIT)
     for secret in _config_secrets():
         redacted = redacted.replace(secret, REDACTED)
     redacted = _JWT_RE.sub(REDACTED, redacted)
@@ -242,9 +286,7 @@ def redact_error_body(body: str, *, limit: int = ERROR_BODY_LIMIT) -> str:
     redacted = _JSON_SECRET_RE.sub(_mask_json_secret, redacted)
     redacted = _ASSIGN_SECRET_RE.sub(_mask_assign_secret, redacted)
     redacted = _LONG_KEY_RE.sub(_mask_long_key, redacted)
-    if len(redacted) > limit:
-        return redacted[:limit]
-    return redacted
+    return _truncate_safely(redacted, limit)
 
 
 def _redact_provider_request_id(value: str | None) -> str | None:
@@ -300,6 +342,9 @@ def log_upstream_error(
     except Exception as exc:
         # Без exc_info: сцепленный InternalServerError хранит сырое тело апстрима.
         logger.error(
-            "Не удалось записать структурный лог ошибки апстрима (%s)",
+            "Не удалось записать структурный лог ошибки апстрима "
+            "(%s, request_id=%s, upstream_status=%s)",
             type(exc).__name__,
+            request_id,
+            upstream_status,
         )

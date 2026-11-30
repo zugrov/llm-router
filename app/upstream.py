@@ -292,8 +292,11 @@ def _remember_failure(
     except Exception as log_exc:
         # Без exc_info и без str: иначе в traceback попадает тело апстрима.
         logger.error(
-            "Не удалось подготовить запись об ошибке апстрима (%s)",
+            "Не удалось подготовить запись об ошибке апстрима "
+            "(%s, request_id=%s, upstream_status=%s)",
             type(log_exc).__name__,
+            request_id,
+            status_code,
         )
         return None
     if _is_attempt_failure(exc, status_code):
@@ -308,8 +311,11 @@ def _remember_failure(
             )
         except Exception as log_exc:
             logger.error(
-                "Не удалось записать лог попытки апстрима (%s)",
+                "Не удалось записать лог попытки апстрима "
+                "(%s, request_id=%s, upstream_status=%s)",
                 type(log_exc).__name__,
+                request_id,
+                status_code,
             )
     return failure
 
@@ -337,8 +343,11 @@ def _log_exhausted(
         )
     except Exception as log_exc:
         logger.error(
-            "Не удалось записать итоговый лог ошибки апстрима (%s)",
+            "Не удалось записать итоговый лог ошибки апстрима "
+            "(%s, request_id=%s, upstream_status=%s)",
             type(log_exc).__name__,
+            request_id,
+            None if failure is None else failure.upstream_status,
         )
 
 
