@@ -20,14 +20,14 @@
 модели невозможен (клиент уже увидел частичный ответ) — при сбое поток завершается
 событием ошибки.
 
-Когда попытки исчерпаны, в логгер llm_router пишется одна структурная запись:
-статус или тип сетевой ошибки, тело без секретов, модель, max_tokens клиента,
-task_type, время ответа и request id (см. app/log.py). POST /v1/complete при
-этом по-прежнему отвечает 502, стрим — событием MODEL_UNAVAILABLE.
+Каждая попытка с 5xx или сетевой ошибкой пишет WARNING (см. app/log.py),
+даже если следующая попытка успешна. Когда попытки исчерпаны, дополнительно
+пишется итоговая запись: POST /v1/complete отвечает 502, стрим — MODEL_UNAVAILABLE.
 """
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -93,6 +93,13 @@ def _is_reasoning_model(model: str) -> bool:
     return model in settings.reasoning_models_set
 
 
+def _sent_max_tokens(model: str, max_tokens: int) -> int:
+    """Лимит, который реально уходит в вызов. Для reasoning-модели больше клиентского."""
+    if _is_reasoning_model(model):
+        return max_tokens + settings.reasoning_token_buffer
+    return max_tokens
+
+
 def classify_exception(exc: Exception) -> tuple[ErrorAction, int | None]:
     """Классифицирует исключение OpenAI SDK по политике retry/fallback."""
     if isinstance(exc, EmptyReasoningOutputError):
@@ -128,9 +135,7 @@ def _extract_cost(usage: object) -> float | None:
 
 async def _call_model(model: str, messages: list[dict[str, str]], max_tokens: int) -> CompletionResult:
     """Один внешний HTTP-вызов к RouterAI под конкретной моделью, без ретраев внутри."""
-    request_max_tokens = max_tokens
-    if _is_reasoning_model(model):
-        request_max_tokens = max_tokens + settings.reasoning_token_buffer
+    request_max_tokens = _sent_max_tokens(model, max_tokens)
 
     response = await _client.chat.completions.create(
         model=model,
@@ -236,13 +241,45 @@ def _capture_failure(
     )
 
 
+def _is_attempt_failure(exc: Exception, status_code: int | None) -> bool:
+    """5xx или обрыв сети. 4xx сюда не входит: это не причина 502 провайдера."""
+    if isinstance(exc, openai.APIConnectionError):
+        return True
+    return status_code is not None and 500 <= status_code <= 599
+
+
+def _log_attempt(
+    *,
+    request_id: str | None,
+    task_type: str,
+    max_tokens: int,
+    attempt: int,
+    upstream_max_tokens: int,
+    failure: _AttemptFailure,
+) -> None:
+    log_upstream_error(
+        level=logging.WARNING,
+        event="upstream_attempt",
+        request_id=request_id,
+        task_type=task_type,
+        model=failure.model,
+        max_tokens=max_tokens,
+        upstream_max_tokens=upstream_max_tokens,
+        attempt=attempt,
+        upstream_status=failure.upstream_status,
+        error_body=failure.error_body,
+        upstream_latency_ms=failure.upstream_latency_ms,
+        provider_request_id=failure.provider_request_id,
+    )
+
+
 def _log_exhausted(
     request_id: str | None,
     task_type: str,
     max_tokens: int,
     failure: _AttemptFailure | None,
 ) -> None:
-    # Одна запись на весь запрос: модель, тело и статус — от последней попытки.
+    # Итог для клиента: модель, тело и статус — от последней попытки.
     # max_tokens — клиентский, до reasoning buffer, чтобы было видно «16 vs 256».
     if failure is None:
         return
@@ -276,11 +313,14 @@ async def complete(
     last_status: int | None = None
     last_message = "unknown error"
     last_failure: _AttemptFailure | None = None
+    attempt_no = 0
 
     # (модель, максимум попыток именно этой модели): primary — до 2 (1 + 1 retry на network error),
     # fallback — 1 (переключение уже финальное, без повторной ретраи RouterAI provider fallback).
     for model, max_attempts in ((pair.primary, 2), (pair.fallback, 1)):
         for attempt in range(max_attempts):
+            attempt_no += 1
+            sent_max_tokens = _sent_max_tokens(model, max_tokens)
             started = time.monotonic()
             try:
                 result = await _call_model(model, messages, max_tokens)
@@ -290,6 +330,15 @@ async def complete(
                 action, status_code = classify_exception(exc)
                 last_status, last_message = status_code, str(exc)
                 last_failure = _capture_failure(exc, model, started, status_code)
+                if _is_attempt_failure(exc, status_code):
+                    _log_attempt(
+                        request_id=request_id,
+                        task_type=task_type,
+                        max_tokens=max_tokens,
+                        attempt=attempt_no,
+                        upstream_max_tokens=sent_max_tokens,
+                        failure=last_failure,
+                    )
                 if action == ErrorAction.NON_RETRYABLE:
                     raise NonRetryableUpstreamError(status_code, str(exc)) from exc
                 if action == ErrorAction.RETRY_SAME and attempt == 0:
@@ -330,12 +379,12 @@ async def stream_complete(
     last_message = "unknown error"
     last_failure: _AttemptFailure | None = None
     chunks_emitted = 0
+    attempt_no = 0
 
     for model, max_attempts in ((pair.primary, 2), (pair.fallback, 1)):
         for attempt in range(max_attempts):
-            request_max_tokens = max_tokens
-            if _is_reasoning_model(model):
-                request_max_tokens = max_tokens + settings.reasoning_token_buffer
+            attempt_no += 1
+            request_max_tokens = _sent_max_tokens(model, max_tokens)
 
             content_parts: list[str] = []
             usage = None
@@ -381,13 +430,23 @@ async def stream_complete(
                 )
                 return
             except Exception as exc:
+                action, status_code = classify_exception(exc)
+                failure = _capture_failure(exc, model, started, status_code)
+                if _is_attempt_failure(exc, status_code):
+                    _log_attempt(
+                        request_id=request_id,
+                        task_type=task_type,
+                        max_tokens=max_tokens,
+                        attempt=attempt_no,
+                        upstream_max_tokens=request_max_tokens,
+                        failure=failure,
+                    )
                 if chunks_emitted > 0:
                     # Клиент уже получил часть ответа — сменить модель нельзя, поток завершаем ошибкой.
                     yield StreamChunk(error=exc)
                     return
-                action, status_code = classify_exception(exc)
                 last_status, last_message = status_code, str(exc)
-                last_failure = _capture_failure(exc, model, started, status_code)
+                last_failure = failure
                 if action == ErrorAction.NON_RETRYABLE:
                     yield StreamChunk(error=NonRetryableUpstreamError(status_code, str(exc)))
                     return

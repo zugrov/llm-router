@@ -1,9 +1,10 @@
-"""Структурный лог ошибки апстрима: маскирование тела и одна запись при 502.
+"""Структурный лог ошибки апстрима: маскирование, WARNING на попытку, итог при 502.
 
 Сеть не используется: провайдер замокан, в теле только заведомо фиктивные строки.
 """
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -41,6 +42,8 @@ _LOG_FIELDS = {
     "upstream_latency_ms",
 }
 
+_ATTEMPT_FIELDS = _LOG_FIELDS | {"upstream_max_tokens", "attempt"}
+
 
 def _secrets() -> list[str]:
     settings = get_settings()
@@ -60,16 +63,32 @@ def _secrets() -> list[str]:
     ]
 
 
-def _upstream_entries(caplog: pytest.LogCaptureFixture) -> list[dict]:
-    entries = []
+def _json_logs(caplog: pytest.LogCaptureFixture, event: str) -> list[tuple[int, dict]]:
+    needle = f'"event": "{event}"'
+    found = []
     for record in caplog.records:
         if record.name != "llm_router":
             continue
         message = record.getMessage()
-        if '"event": "upstream_error"' not in message:
+        if needle not in message:
             continue
-        entries.append(json.loads(message))
-    return entries
+        found.append((record.levelno, json.loads(message)))
+    return found
+
+
+def _upstream_entries(caplog: pytest.LogCaptureFixture) -> list[dict]:
+    return [payload for _, payload in _json_logs(caplog, "upstream_error")]
+
+
+def _attempt_entries(caplog: pytest.LogCaptureFixture) -> list[tuple[int, dict]]:
+    return _json_logs(caplog, "upstream_attempt")
+
+
+def _ok_response():
+    usage = SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5, cost=0.01)
+    message = SimpleNamespace(content="ok")
+    choice = SimpleNamespace(message=message, finish_reason="stop")
+    return SimpleNamespace(choices=[choice], usage=usage)
 
 
 def _status_error(status_code: int, payload: dict, headers: dict | None = None):
@@ -242,6 +261,18 @@ class TestUpstreamErrorLog:
         assert "max_tokens too small" in entry["error_body"]
         assert len(entry["error_body"]) <= ERROR_BODY_LIMIT
 
+        attempts = _attempt_entries(caplog)
+        assert [level for level, _ in attempts] == [logging.WARNING, logging.WARNING]
+        assert [payload["attempt"] for _, payload in attempts] == [1, 2]
+        primary, fallback = (payload for _, payload in attempts)
+        buffer = get_settings().reasoning_token_buffer
+        assert primary["model"] == pair.primary
+        assert primary["upstream_max_tokens"] == 16
+        assert fallback["model"] == pair.fallback
+        assert fallback["upstream_max_tokens"] == 16 + buffer
+        assert set(primary) == _ATTEMPT_FIELDS
+        assert set(fallback) == _ATTEMPT_FIELDS
+
         for secret in _secrets() + [PROMPT, AUTH_HEADERS["X-Internal-Secret"]]:
             assert secret not in caplog.text, secret
             assert secret not in resp.text, secret
@@ -276,8 +307,12 @@ class TestUpstreamErrorLog:
 
         assert resp.status_code == 502
         assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
-        # primary дважды (сетевой retry) и один fallback — в логе всё равно одна запись.
+        # primary дважды (сетевой retry) и один fallback.
         assert mock_client.chat.completions.create.call_count == 3
+        attempts = _attempt_entries(caplog)
+        assert [level for level, _ in attempts] == [logging.WARNING] * 3
+        assert [payload["attempt"] for _, payload in attempts] == [1, 2, 3]
+        assert [payload["upstream_status"] for _, payload in attempts] == ["APITimeoutError"] * 3
         entries = _upstream_entries(caplog)
         assert len(entries) == 1
         entry = entries[0]
@@ -314,6 +349,72 @@ class TestUpstreamErrorLog:
         assert resp.json()["detail"]["error_code"] == "INVALID_REQUEST"
         assert mock_client.chat.completions.create.call_count == 1
         assert _upstream_entries(caplog) == []
+        assert _attempt_entries(caplog) == []
         assert FAKE_SK not in caplog.text
         assert FAKE_SK not in resp.text
         assert PROMPT not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_502_then_success_logs_warning_and_returns_200(self, client, caplog):
+        pair = resolve_models("extraction")
+        assert pair is not None
+
+        async def fail_then_ok(*_args, **_kwargs):
+            if fail_then_ok.calls == 0:
+                fail_then_ok.calls += 1
+                raise _status_error(
+                    502,
+                    _provider_payload(),
+                    headers={"request-id": PROVIDER_REQUEST_ID},
+                )
+            return _ok_response()
+
+        fail_then_ok.calls = 0
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=fail_then_ok)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": PROMPT,
+                        "max_tokens": 16,
+                        "request_id": "req-fallback-ok",
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 200
+        assert resp.json()["request_id"] == "req-fallback-ok"
+        assert resp.json()["content"] == "ok"
+        assert resp.json()["model_actual"] == pair.fallback
+        assert mock_client.chat.completions.create.call_count == 2
+        # Клиент получил 200 — итоговой записи 502 нет.
+        assert _upstream_entries(caplog) == []
+
+        attempts = _attempt_entries(caplog)
+        assert len(attempts) == 1
+        level, entry = attempts[0]
+        assert level == logging.WARNING
+        assert set(entry) == _ATTEMPT_FIELDS
+        assert entry["event"] == "upstream_attempt"
+        assert entry["attempt"] == 1
+        assert entry["request_id"] == "req-fallback-ok"
+        assert entry["provider_request_id"] == PROVIDER_REQUEST_ID
+        assert entry["upstream_status"] == 502
+        assert entry["model"] == pair.primary
+        assert entry["max_tokens"] == 16
+        assert entry["upstream_max_tokens"] == 16
+        assert entry["task_type"] == "extraction"
+        assert isinstance(entry["upstream_latency_ms"], int)
+        assert entry["upstream_latency_ms"] >= 0
+        assert "max_tokens too small" in entry["error_body"]
+        assert len(entry["error_body"]) <= ERROR_BODY_LIMIT
+
+        for secret in _secrets() + [PROMPT, AUTH_HEADERS["X-Internal-Secret"]]:
+            assert secret not in caplog.text, secret
+            assert secret not in resp.text, secret
+            assert secret not in entry["error_body"], secret

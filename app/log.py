@@ -1,13 +1,14 @@
 """
-Логирование запросов в request_log и одна структурная запись об ошибке апстрима.
+Логирование запросов в request_log и структурные записи об ошибках апстрима.
 
 В request_log — только метаданные, без сырого prompt/response, без X-Internal-Secret
 и без ROUTERAI_API_KEY. Схема таблицы — db/init.sql.
 
-Когда попытки исчерпаны, в логгер llm_router (тот же, что в app/main.py)
-пишется одна JSON-строка: статус апстрима или тип сетевой ошибки, обрезанное
-тело без секретов, модель, max_tokens, task_type, время ответа и request id.
-Для POST /v1/complete это ответ 502, для стрима — событие MODEL_UNAVAILABLE.
+Каждая неудачная попытка с 5xx или сетевой ошибкой пишется в логгер llm_router
+(тот же, что в app/main.py) на уровне WARNING — даже если retry или fallback
+потом успешен. Когда попытки исчерпаны, дополнительно пишется итоговая запись
+ERROR: для POST /v1/complete это ответ 502, для стрима — MODEL_UNAVAILABLE.
+В обеих записях тело обрезано и без секретов.
 """
 from __future__ import annotations
 
@@ -168,22 +169,35 @@ def log_upstream_error(
     error_body: str,
     upstream_latency_ms: int | None,
     provider_request_id: str | None,
+    level: int = logging.ERROR,
+    event: str = "upstream_error",
+    attempt: int | None = None,
+    upstream_max_tokens: int | None = None,
 ) -> None:
-    """Одна JSON-строка в логгер llm_router. Не бросает исключений наружу."""
+    """Одна JSON-строка в логгер llm_router. Не бросает исключений наружу.
+
+    Итог при 502 клиенту — event=upstream_error, уровень ERROR.
+    Отдельная попытка — event=upstream_attempt, уровень WARNING: тогда же
+    пишутся attempt и upstream_max_tokens (лимит, реально ушедший в вызов).
+    """
     try:
         if not request_id:
             request_id = str(uuid.uuid4())
-        payload = {
-            "event": "upstream_error",
+        payload: dict[str, object] = {
+            "event": event,
             "request_id": request_id,
             "provider_request_id": _redact_provider_request_id(provider_request_id),
             "upstream_status": upstream_status,
             "error_body": redact_error_body(error_body),
             "model": model,
             "max_tokens": max_tokens,
-            "task_type": task_type,
-            "upstream_latency_ms": upstream_latency_ms,
         }
-        logger.error("%s", json.dumps(payload, ensure_ascii=False))
+        if upstream_max_tokens is not None:
+            payload["upstream_max_tokens"] = upstream_max_tokens
+        payload["task_type"] = task_type
+        payload["upstream_latency_ms"] = upstream_latency_ms
+        if attempt is not None:
+            payload["attempt"] = attempt
+        logger.log(level, "%s", json.dumps(payload, ensure_ascii=False))
     except Exception:
         logger.exception("Не удалось записать структурный лог ошибки апстрима")
