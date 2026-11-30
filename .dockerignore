@@ -1,0 +1,92 @@
+# Контекст сборки — корень репозитория (docker-compose.yml: build.context: .).
+# Образ llm-router: poetry install по pyproject.toml / poetry.lock, затем COPY . .
+# Секреты в слой не кладём: compose читает .env с хоста (env_file) уже при запуске.
+# .env.example сборке не нужен — это шаблон для `cp .env.example .env` на хосте.
+
+# Локальные env и секреты
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Метаданные VCS
+.git
+.git/**
+**/.git
+**/.git/**
+
+# Зависимости ставятся внутри образа, хостовые каталоги не копируем
+node_modules
+node_modules/**
+**/node_modules
+**/node_modules/**
+
+# Кэши и виртуальные окружения Python (и типичные кэши рядом со стеком)
+__pycache__
+__pycache__/**
+**/__pycache__
+**/__pycache__/**
+*.py[cod]
+**/*.py[cod]
+.pytest_cache
+.pytest_cache/**
+**/.pytest_cache
+**/.pytest_cache/**
+.mypy_cache
+.mypy_cache/**
+**/.mypy_cache
+**/.mypy_cache/**
+.ruff_cache
+.ruff_cache/**
+**/.ruff_cache
+**/.ruff_cache/**
+.venv
+.venv/**
+**/.venv
+**/.venv/**
+.venv39
+.venv39/**
+**/.venv39
+**/.venv39/**
+venv
+venv/**
+**/venv
+**/venv/**
+.cache
+.cache/**
+**/.cache
+**/.cache/**
+.next
+.next/**
+**/.next
+**/.next/**
+*.egg-info
+*.egg-info/**
+**/*.egg-info
+**/*.egg-info/**
+.tox
+.tox/**
+**/.tox
+**/.tox/**
+.coverage
+.coverage.*
+htmlcov
+htmlcov/**
+**/htmlcov
+**/htmlcov/**
+dist
+dist/**
+**/dist
+**/dist/**
+build
+build/**
+**/build
+**/build/**
+
+# Логи
+*.log
+**/*.log
+logs
+logs/**
+**/logs
+**/logs/**
