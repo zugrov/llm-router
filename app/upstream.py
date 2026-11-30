@@ -384,7 +384,9 @@ async def complete(
                 return result
             except Exception as exc:  # классифицируем ниже по типу исключения OpenAI SDK
                 action, status_code = classify_exception(exc)
-                last_status, last_message = status_code, str(exc)
+                last_status = status_code
+                # В сообщении только тип и статус: str(exc) содержит сырое тело.
+                last_message = f"{type(exc).__name__}:{status_code}"
                 failure = _remember_failure(
                     exc,
                     model=model,
@@ -399,7 +401,7 @@ async def complete(
                 if failure is not None:
                     last_failure = failure
                 if action == ErrorAction.NON_RETRYABLE:
-                    raise NonRetryableUpstreamError(status_code, str(exc)) from exc
+                    raise NonRetryableUpstreamError(status_code, last_message) from exc
                 if action == ErrorAction.RETRY_SAME and attempt == 0:
                     continue  # ещё одна попытка той же модели (только сетевые ошибки)
                 break  # переходим к следующей модели (primary -> fallback)
@@ -507,9 +509,10 @@ async def stream_complete(
                     # Клиент уже получил часть ответа — сменить модель нельзя, поток завершаем ошибкой.
                     yield StreamChunk(error=exc)
                     return
-                last_status, last_message = status_code, str(exc)
+                last_status = status_code
+                last_message = f"{type(exc).__name__}:{status_code}"
                 if action == ErrorAction.NON_RETRYABLE:
-                    yield StreamChunk(error=NonRetryableUpstreamError(status_code, str(exc)))
+                    yield StreamChunk(error=NonRetryableUpstreamError(status_code, last_message))
                     return
                 if action == ErrorAction.RETRY_SAME and attempt == 0:
                     continue

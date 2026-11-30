@@ -44,7 +44,10 @@ def _chain_has_upstream(exc: BaseException) -> bool:
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        if isinstance(current, openai.APIError):
+        if isinstance(
+            current,
+            (openai.APIError, UpstreamExhaustedError, NonRetryableUpstreamError),
+        ):
             return True
         stack.append(current.__cause__)
         if not current.__suppress_context__:

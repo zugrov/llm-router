@@ -39,30 +39,39 @@ _MIN_CONFIG_SECRET_LENGTH = 8
 # Префикс не длиннее 64: иначе [\w-]* на большом тексте даёт квадратичный поиск.
 _SECRET_SUFFIX = "authorization|password|secret|token|key"
 _SECRET_NAME = rf"[A-Za-z0-9_-]{{0,64}}(?:{_SECRET_SUFFIX})"
-# Повторы ограничены: неограниченный * перед несовпавшим хвостом даёт O(n^2).
-_JSON_VALUE = r'(?:"[^"\\]{1,512}"|-?\d{1,32}(?:\.\d{1,8})?)'
+# Кавычки: всё до пары, с экранированием. Без пары — до конца строки.
+# Вход уже обрезан до 4096, повтор тоже ограничен, чтобы 1 МБ не разъехался.
+_QUOTED_VALUE = (
+    r'"(?:[^"\\\r\n]|\\.){0,4096}(?:"|(?=[\r\n])|$)'
+    r"|'(?:[^'\\\r\n]|\\.){0,4096}(?:'|(?=[\r\n])|$)"
+    r"|`(?:[^`\\\r\n]|\\.){0,4096}(?:`|(?=[\r\n])|$)"
+    r"|“(?:[^”\\\r\n]|\\.){0,4096}(?:”|(?=[\r\n])|$)"
+    r"|«(?:[^»\\\r\n]|\\.){0,4096}(?:»|(?=[\r\n])|$)"
+)
+# Без кавычек: до пробела, переноса, , ; & } ] или конца.
+_BARE_VALUE = r"[^\s,;&}\]]{1,4096}"
+_JSON_VALUE = rf'(?:{_QUOTED_VALUE}|-?\d{{1,4096}}(?:\.\d{{1,4096}})?)'
 _JSON_SECRET_RE = re.compile(
     rf'"(?P<key>{_SECRET_NAME})"[ \t]{{0,16}}:[ \t]{{0,16}}{_JSON_VALUE}',
     re.IGNORECASE,
 )
 # То же поле, когда JSON экранирован внутри строки: \"api_key\": \"...\".
 _JSON_ESC_SECRET_RE = re.compile(
-    rf'\\"(?P<key>{_SECRET_NAME})\\"\s{{0,16}}:\s{{0,16}}'
-    rf'\\"[^"\\]{{1,512}}\\"',
+    rf'\\"(?P<key>{_SECRET_NAME})\\"[ \t]{{0,16}}:[ \t]{{0,16}}'
+    rf'\\"(?:[^"\\]|\\.){{0,4096}}(?:\\"|$)',
     re.IGNORECASE,
 )
 # Имена, которые только похожи на секрет. Короткое значение не трогаем.
 _SAFE_FIELD_NAMES = frozenset(
     {"cache_key", "idempotency_key", "stop_token", "bos_token"}
 )
-# После имени обязан встретиться = : или >. Иначе «token limit» сотрёт слово.
-# Вокруг него до 16 пробелов, кавычек и знаков =>:- . Значение — целиком.
+# После имени нужен = : > | или -. Иначе «token limit» сотрёт следующее слово.
+# Пробелов вокруг разделителя — не больше 16. Значение маскируется целиком.
 _ASSIGN_SECRET_RE = re.compile(
     rf"(?<![A-Za-z0-9_])"
     rf"(?P<q>')?(?P<key>{_SECRET_NAME})(?(q)')"
-    rf"(?P<sep>(?:[ \t\r\n'\"]{{0,16}}[=:>][ \t\r\n=:>'\"-]{{0,16}}))"
-    rf"(?P<val>[A-Za-z0-9_./+=-]{{1,512}})"
-    rf"['\"]?",
+    rf"(?P<sep>(?:[ \t]{{0,16}}[:=|>-][ \t\r\n:=|>-]{{0,16}}))"
+    rf"(?:{_QUOTED_VALUE}|{_BARE_VALUE})",
     re.IGNORECASE,
 )
 # Схема необязательна: «Authorization: Bearer …» и «Authorization: <токен>».
@@ -249,10 +258,18 @@ def _is_token_char(char: str) -> bool:
     return char.isalnum() or char in "_+/=-"
 
 
+# Если разрез пришёлся ровно перед «@», пароль в ://user:pass иначе остаётся без маски.
+_USERINFO_BEFORE_AT = re.compile(
+    r"[a-zA-Z][a-zA-Z0-9+.-]{1,16}://[^/\s:@]{1,128}:[^\s/@]*$"
+)
+
+
 def _truncate_safely(text: str, limit: int) -> str:
     """Обрезка не оставляет хвост токена, разрезанного ровно на границе."""
     if len(text) <= limit:
         return text
+    if text[limit] == "@" and _USERINFO_BEFORE_AT.search(text[:limit]):
+        return text[: limit + 1]
     if not (_is_token_char(text[limit - 1]) and _is_token_char(text[limit])):
         return text[:limit]
     cut = limit

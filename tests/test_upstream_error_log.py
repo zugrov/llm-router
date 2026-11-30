@@ -395,8 +395,10 @@ class TestAssignAndLongTokens:
             f"api_key => {S}",
             f"api_key := {S}",
             f"api_key:\n  - {S}",
+            f"api_key -> {S}",
+            f"api_key | {S}",
         ],
-        ids=["arrow", "colon_equals", "yaml_list"],
+        ids=["arrow", "colon_equals", "yaml_list", "arrow_dash", "pipe"],
     )
     def test_b1_other_separators(self, body: str):
         assert S not in redact_error_body(body)
@@ -465,6 +467,13 @@ class TestAssignAndLongTokens:
             ("sk", _SK_RE, "sk-" + "a" * million),
             ("jwt", _JWT_RE, "eyJ" + "a" * million),
             ("long_key", _LONG_KEY_RE, "a" * million),
+            ("json_unclosed", _JSON_SECRET_RE, '"password": "' + "a" * million),
+            ("json_backslashes", _JSON_SECRET_RE, '"password": "' + "\\" * million),
+            (
+                "assign_unclosed",
+                _ASSIGN_SECRET_RE,
+                'password="' + "a" * million,
+            ),
         ]
         for name, pattern, text in pattern_inputs:
             assert len(text) >= million, name
@@ -478,6 +487,8 @@ class TestAssignAndLongTokens:
             "a" * million,
             "api_key" * (million // 7 + 1),
             '"api_key"' + (" " * million),
+            '"password": "' + "a" * million,
+            '"password": "' + "\\" * million,
         ]
         for body in bodies:
             started = time.perf_counter()
@@ -971,3 +982,130 @@ class TestUpstreamErrorLog:
         _assert_log_has_no_secret(caplog, S)
         assert "Error code: 502" not in caplog.text
 
+
+_MARK = "QAFAKEprefix"
+_ODD_PASSWORD = f"{_MARK}!pa$$-w0rd%x"
+
+
+class TestValueIsMaskedWhole:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            f"password={_ODD_PASSWORD}",
+            f'password="{_ODD_PASSWORD}"',
+            f"password:\n  - {_ODD_PASSWORD}",
+            f'password="{_MARK} secret words"',
+            f"password=`{_ODD_PASSWORD}`",
+            f"password=“{_ODD_PASSWORD}”",
+            f"password=«{_ODD_PASSWORD}»",
+        ],
+        ids=[
+            "bare_symbols",
+            "quoted_symbols",
+            "yaml_symbols",
+            "quoted_words",
+            "backticks",
+            "curly_quotes",
+            "guillemets",
+        ],
+    )
+    def test_b1_whole_value(self, body: str):
+        result = redact_error_body(body)
+        assert _ODD_PASSWORD not in result
+        assert f"{_MARK} secret words" not in result
+        assert "pa$$" not in result
+
+    def test_b1_json_escapes(self):
+        raw = '{"password": "QAFAKE\\"mid\\\\end\\/x\\u041f"}'
+        result = redact_error_body(raw)
+        assert "QAFAKE" not in result
+        assert "\\u041f" not in result
+        cyr = json.dumps({"password": "Привет"}, ensure_ascii=True)
+        assert "\\u041f" not in redact_error_body(cyr)
+        assert "Привет" not in redact_error_body(cyr)
+
+    def test_b1_long_value_and_long_number(self):
+        long_value = "QAFAKE" + ("x" * 600)
+        digits = "9" * 40
+        assert long_value not in redact_error_body(f"password={long_value}")
+        assert long_value not in redact_error_body(f'password="{long_value}"')
+        assert digits not in redact_error_body('{"password": ' + digits + "}")
+
+    def test_userinfo_cut_keeps_at_so_password_is_masked(self):
+        from app.log import REDACT_INPUT_LIMIT
+
+        password = "QAFAKEsecret_7x9"
+        marker = "https://u:" + password
+        # Длинный токен, затем URL. «@» стоит ровно на границе 4096.
+        prefix = "a" * (REDACT_INPUT_LIMIT - len(marker) - 1)
+        body = prefix + "\n" + marker + "@host/x"
+        assert body.index("@") == REDACT_INPUT_LIMIT
+        assert password not in redact_error_body(body)
+
+
+class TestLogRequestFailureHidesUpstreamBody:
+    @pytest.mark.asyncio
+    async def test_non_stream_log_request_failure(self, client, caplog, monkeypatch):
+        async def boom(**_kwargs):
+            raise RuntimeError("db-down")
+
+        monkeypatch.setattr("app.main.log_request", boom)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        caplog.set_level(logging.DEBUG)
+        with patch("app.upstream._client") as mock_client:
+            mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+            resp = await client.post(
+                "/v1/complete",
+                json={
+                    "project": "cfo-autopilot",
+                    "task_type": "extraction",
+                    "system": "system",
+                    "prompt": "p",
+                    "max_tokens": 16,
+                    "request_id": "req-db-down",
+                },
+                headers=AUTH_HEADERS,
+            )
+        assert resp.status_code == 502
+        assert resp.content == (
+            b'{"detail":{"request_id":"req-db-down","error_code":"MODEL_UNAVAILABLE"}}'
+        )
+        _assert_log_has_no_secret(caplog, S)
+        assert "Error code: 502" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_stream_log_request_failure(self, client, caplog, monkeypatch):
+        async def boom(**_kwargs):
+            raise RuntimeError("db-down")
+
+        monkeypatch.setattr("app.main.log_request", boom)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        caplog.set_level(logging.DEBUG)
+        with patch("app.upstream._client") as mock_client:
+            mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+            async with client.stream(
+                "POST",
+                "/v1/complete/stream",
+                json={
+                    "project": "grill",
+                    "task_type": "chat",
+                    "system": "system",
+                    "prompt": "p",
+                    "max_tokens": 16,
+                },
+                headers=AUTH_HEADERS,
+            ) as resp:
+                assert resp.status_code == 200
+                streamed = "".join([chunk async for chunk in resp.aiter_text()])
+        assert '"error_code": "MODEL_UNAVAILABLE"' in streamed
+        assert S not in streamed
+        _assert_log_has_no_secret(caplog, S)
+        assert "Error code: 502" not in caplog.text
