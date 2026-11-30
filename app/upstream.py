@@ -41,6 +41,7 @@ from app.log import log_upstream_error
 from app.routing import resolve_models
 
 settings = get_settings()
+logger = logging.getLogger("llm_router")
 
 _client = AsyncOpenAI(api_key=settings.routerai_api_key, base_url=settings.routerai_base_url)
 
@@ -273,6 +274,39 @@ def _log_attempt(
     )
 
 
+def _remember_failure(
+    exc: Exception,
+    *,
+    model: str,
+    started: float,
+    status_code: int | None,
+    request_id: str | None,
+    task_type: str,
+    max_tokens: int,
+    attempt: int,
+    upstream_max_tokens: int,
+) -> _AttemptFailure | None:
+    """Сбор и запись лога не должны превращать 502 для клиента в 500."""
+    try:
+        failure = _capture_failure(exc, model, started, status_code)
+    except Exception:
+        logger.exception("Не удалось подготовить запись об ошибке апстрима")
+        return None
+    if _is_attempt_failure(exc, status_code):
+        try:
+            _log_attempt(
+                request_id=request_id,
+                task_type=task_type,
+                max_tokens=max_tokens,
+                attempt=attempt,
+                upstream_max_tokens=upstream_max_tokens,
+                failure=failure,
+            )
+        except Exception:
+            logger.exception("Не удалось записать лог попытки апстрима")
+    return failure
+
+
 def _log_exhausted(
     request_id: str | None,
     task_type: str,
@@ -283,16 +317,19 @@ def _log_exhausted(
     # max_tokens — клиентский, до reasoning buffer, чтобы было видно «16 vs 256».
     if failure is None:
         return
-    log_upstream_error(
-        request_id=request_id,
-        task_type=task_type,
-        model=failure.model,
-        max_tokens=max_tokens,
-        upstream_status=failure.upstream_status,
-        error_body=failure.error_body,
-        upstream_latency_ms=failure.upstream_latency_ms,
-        provider_request_id=failure.provider_request_id,
-    )
+    try:
+        log_upstream_error(
+            request_id=request_id,
+            task_type=task_type,
+            model=failure.model,
+            max_tokens=max_tokens,
+            upstream_status=failure.upstream_status,
+            error_body=failure.error_body,
+            upstream_latency_ms=failure.upstream_latency_ms,
+            provider_request_id=failure.provider_request_id,
+        )
+    except Exception:
+        logger.exception("Не удалось записать итоговый лог ошибки апстрима")
 
 
 async def complete(
@@ -329,16 +366,19 @@ async def complete(
             except Exception as exc:  # классифицируем ниже по типу исключения OpenAI SDK
                 action, status_code = classify_exception(exc)
                 last_status, last_message = status_code, str(exc)
-                last_failure = _capture_failure(exc, model, started, status_code)
-                if _is_attempt_failure(exc, status_code):
-                    _log_attempt(
-                        request_id=request_id,
-                        task_type=task_type,
-                        max_tokens=max_tokens,
-                        attempt=attempt_no,
-                        upstream_max_tokens=sent_max_tokens,
-                        failure=last_failure,
-                    )
+                failure = _remember_failure(
+                    exc,
+                    model=model,
+                    started=started,
+                    status_code=status_code,
+                    request_id=request_id,
+                    task_type=task_type,
+                    max_tokens=max_tokens,
+                    attempt=attempt_no,
+                    upstream_max_tokens=sent_max_tokens,
+                )
+                if failure is not None:
+                    last_failure = failure
                 if action == ErrorAction.NON_RETRYABLE:
                     raise NonRetryableUpstreamError(status_code, str(exc)) from exc
                 if action == ErrorAction.RETRY_SAME and attempt == 0:
@@ -431,22 +471,24 @@ async def stream_complete(
                 return
             except Exception as exc:
                 action, status_code = classify_exception(exc)
-                failure = _capture_failure(exc, model, started, status_code)
-                if _is_attempt_failure(exc, status_code):
-                    _log_attempt(
-                        request_id=request_id,
-                        task_type=task_type,
-                        max_tokens=max_tokens,
-                        attempt=attempt_no,
-                        upstream_max_tokens=request_max_tokens,
-                        failure=failure,
-                    )
+                failure = _remember_failure(
+                    exc,
+                    model=model,
+                    started=started,
+                    status_code=status_code,
+                    request_id=request_id,
+                    task_type=task_type,
+                    max_tokens=max_tokens,
+                    attempt=attempt_no,
+                    upstream_max_tokens=request_max_tokens,
+                )
+                if failure is not None:
+                    last_failure = failure
                 if chunks_emitted > 0:
                     # Клиент уже получил часть ответа — сменить модель нельзя, поток завершаем ошибкой.
                     yield StreamChunk(error=exc)
                     return
                 last_status, last_message = status_code, str(exc)
-                last_failure = failure
                 if action == ErrorAction.NON_RETRYABLE:
                     yield StreamChunk(error=NonRetryableUpstreamError(status_code, str(exc)))
                     return

@@ -33,20 +33,41 @@ REDACTED = "[REDACTED]"
 # вроде пароля "test" замаскирует обычные слова в тексте ошибки.
 _MIN_CONFIG_SECRET_LENGTH = 8
 
-_SECRET_FIELD = "api_key|apikey|token|authorization|password"
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
-_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}")
+# Имя поля заканчивается на key/token/secret/password/authorization.
+# Префикс не длиннее 64: иначе [\w-]* на большом тексте даёт квадратичный поиск.
+_SECRET_SUFFIX = "authorization|password|secret|token|key"
+_SECRET_NAME = rf"[A-Za-z0-9_-]{{0,64}}(?:{_SECRET_SUFFIX})"
+_JSON_VALUE = r'(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)'
 _JSON_SECRET_RE = re.compile(
-    rf'"(?P<key>{_SECRET_FIELD})"\s*:\s*"(?:[^"\\]|\\.)*"',
+    rf'"(?P<key>{_SECRET_NAME})"\s*:\s*{_JSON_VALUE}',
     re.IGNORECASE,
 )
-_QUERY_SECRET_RE = re.compile(
-    "(?i)([?&](?:" + _SECRET_FIELD + ")=)[^&#\\s\"']+"
+# То же поле, когда JSON экранирован внутри строки: \"api_key\": \"...\".
+_JSON_ESC_SECRET_RE = re.compile(
+    rf'\\"(?P<key>{_SECRET_NAME})\\"\s*:\s*'
+    rf'(?:\\"(?:[^"\\]|\\.)*\\"|\d+(?:\.\d+)?)',
+    re.IGNORECASE,
 )
-# Длинный токен без пробелов: hex, base64, url-safe ключи. Порог 32 — типичная
-# длина сырого секрета; более короткие слова и слаги моделей не трогаем.
+# key=value и в query, и в тексте, без обязательных ? или &.
+_ASSIGN_SECRET_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-])(?P<key>{_SECRET_NAME})=[^&#\s\"']*",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bAuthorization\s*:\s*[A-Za-z][A-Za-z0-9._+-]*\s+)[^\s,\"']+"
+)
+_X_API_KEY_RE = re.compile(r"(?i)(\bx-api-key\s*:\s*)[^\s,\"']+")
+# Atomic group: на длинной строке без точек не перебираем откат.
+_JWT_RE = re.compile(
+    r"(?>eyJ[A-Za-z0-9_-]+)\.(?>eyJ[A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,\"']+")
+_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}")
+# Длинный токен маскируем только если в нём есть заглавная или «+».
+# «/» в класс не входит: иначе путь модели склеивается в один токен.
+# snake_case без заглавных и id chatcmpl-... остаются как есть.
 _LONG_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"
+    r"(?<![A-Za-z0-9_+=-])[A-Za-z0-9_+=-]{32,}(?![A-Za-z0-9_+=-])"
 )
 
 
@@ -124,8 +145,23 @@ def _mask_json_secret(match: re.Match[str]) -> str:
     return f'"{match.group("key")}": "{REDACTED}"'
 
 
-def _mask_query_secret(match: re.Match[str]) -> str:
+def _mask_escaped_json_secret(match: re.Match[str]) -> str:
+    return f'\\"{match.group("key")}\\": \\"{REDACTED}\\"'
+
+
+def _mask_assign_secret(match: re.Match[str]) -> str:
+    return f"{match.group('key')}={REDACTED}"
+
+
+def _mask_prefix(match: re.Match[str]) -> str:
     return f"{match.group(1)}{REDACTED}"
+
+
+def _mask_long_key(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if any(char.isupper() or char == "+" for char in token):
+        return REDACTED
+    return token
 
 
 def redact_error_body(body: str, *, limit: int = ERROR_BODY_LIMIT) -> str:
@@ -139,11 +175,15 @@ def redact_error_body(body: str, *, limit: int = ERROR_BODY_LIMIT) -> str:
     redacted = body
     for secret in _config_secrets():
         redacted = redacted.replace(secret, REDACTED)
+    redacted = _JWT_RE.sub(REDACTED, redacted)
+    redacted = _AUTH_HEADER_RE.sub(_mask_prefix, redacted)
+    redacted = _X_API_KEY_RE.sub(_mask_prefix, redacted)
     redacted = _BEARER_RE.sub(f"Bearer {REDACTED}", redacted)
     redacted = _SK_RE.sub(REDACTED, redacted)
+    redacted = _JSON_ESC_SECRET_RE.sub(_mask_escaped_json_secret, redacted)
     redacted = _JSON_SECRET_RE.sub(_mask_json_secret, redacted)
-    redacted = _QUERY_SECRET_RE.sub(_mask_query_secret, redacted)
-    redacted = _LONG_KEY_RE.sub(REDACTED, redacted)
+    redacted = _ASSIGN_SECRET_RE.sub(_mask_assign_secret, redacted)
+    redacted = _LONG_KEY_RE.sub(_mask_long_key, redacted)
     if len(redacted) > limit:
         return redacted[:limit]
     return redacted

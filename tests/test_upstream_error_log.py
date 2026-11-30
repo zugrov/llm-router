@@ -206,6 +206,89 @@ class TestRedactErrorBody:
         assert len(result) <= ERROR_BODY_LIMIT
 
 
+S = "QAFAKEsecret_7x9"
+_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJxYSJ9.QAFAKEsig"
+_BASIC = "UUFGQUtFOnBhc3M="
+_BENIGN = (
+    "upstream_connect_error_or_disconnect_reset_before_headers",
+    "deepseek/deepseek-v4-pro-0813/providers/fireworks/region-eu",
+    "chatcmpl-0123456789abcdef0123456789abcdef",
+    "Иванов token limit exceeded",
+)
+
+
+def _short_secret_cases() -> list[tuple[str, str, tuple[str, ...]]]:
+    nested = {"error": {"details": {"api_key": S}}}
+    return [
+        (
+            "case_01_json_access_token",
+            json.dumps({"error": {"message": "bad", "access_token": S}}),
+            (S,),
+        ),
+        ("case_02_query_key", f"GET https://up.example/v1?key={S}&x=1", (S,)),
+        ("case_03_json_secret", json.dumps({"secret": S}), (S,)),
+        (
+            "case_04_escaped_json_api_key",
+            json.dumps({"error": json.dumps({"api_key": S})}),
+            (S,),
+        ),
+        ("case_05_refresh_token", json.dumps({"refresh_token": S}), (S,)),
+        ("case_05_client_secret", json.dumps({"client_secret": S}), (S,)),
+        ("case_05_x_api_key", json.dumps({"x-api-key": S}), (S,)),
+        ("case_05_apiKey", json.dumps({"apiKey": S}), (S,)),
+        ("case_05_token", json.dumps({"token": S}), (S,)),
+        ("case_05_password", json.dumps({"password": S}), (S,)),
+        ("case_05_nested_api_key", json.dumps(nested), (S,)),
+        ("case_05_spaced_api_key", '{ "api_key"   :   "' + S + '" }', (S,)),
+        ("case_06_numeric_token", '{"token": 9876543210123}', ("9876543210123",)),
+        ("case_07_query_access_token", f"GET https://up.example/v1?access_token={S}", (S,)),
+        ("case_07_query_api_key", f"GET https://up.example/v1?api_key={S}", (S,)),
+        ("case_07_query_apiKey", f"GET https://up.example/v1?apiKey={S}", (S,)),
+        ("case_07_query_token", f"GET https://up.example/v1?x=1&token={S}", (S,)),
+        ("case_08_plain_api_key", f"bad param api_key={S}", (S,)),
+        ("case_09_x_api_key_header", f"x-api-key: {S}", (S,)),
+        ("case_10_basic", f"Authorization: Basic {_BASIC}", (_BASIC,)),
+        ("case_10_bearer_text", f"see Bearer {S} in text", (S,)),
+        (
+            "case_10_bearer_in_json",
+            json.dumps({"request_headers": {"Authorization": f"Bearer {S}"}}),
+            (S,),
+        ),
+        ("case_11_jwt_header", f"Authorization: Bearer {_JWT}", (_JWT, "QAFAKEsig")),
+        ("case_11_jwt_bare", _JWT, (_JWT, "QAFAKEsig")),
+    ]
+
+
+class TestShortNamedSecrets:
+    @pytest.mark.parametrize(
+        ("case_id", "body", "forbidden"),
+        _short_secret_cases(),
+        ids=[item[0] for item in _short_secret_cases()],
+    )
+    def test_masks_case(self, case_id: str, body: str, forbidden: tuple[str, ...]):
+        result = redact_error_body(body)
+        for secret in forbidden:
+            assert secret not in result, case_id
+        if case_id == "case_01_json_access_token":
+            assert "bad" in result
+
+    def test_benign_strings_stay(self):
+        for sample in _BENIGN:
+            assert redact_error_body(sample) == sample
+
+    def test_no_catastrophic_backtracking_on_10mb(self):
+        import time
+
+        started = time.perf_counter()
+        redacted = redact_error_body("a" * 10_000_000)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 2
+        assert redacted == "a" * ERROR_BODY_LIMIT
+        started = time.perf_counter()
+        redact_error_body('"' * 10_000_000)
+        assert time.perf_counter() - started < 2
+
+
 class TestUpstreamErrorLog:
     @pytest.mark.asyncio
     async def test_provider_502_logs_fields_without_secrets(self, client, caplog):
@@ -418,3 +501,96 @@ class TestUpstreamErrorLog:
             assert secret not in caplog.text, secret
             assert secret not in resp.text, secret
             assert secret not in entry["error_body"], secret
+
+    @pytest.mark.asyncio
+    async def test_e2e_502_short_access_token_not_in_logs(self, client, caplog):
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _status_error(502, payload)
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                        "request_id": "req-access-token",
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
+        assert _attempt_entries(caplog)
+        assert _upstream_entries(caplog)
+        assert S not in caplog.text
+        assert S not in resp.text
+
+    @pytest.mark.asyncio
+    async def test_log_failure_still_returns_502(self, client, monkeypatch):
+        def explode(*_args, **_kwargs):
+            raise RuntimeError("log broken")
+
+        monkeypatch.setattr("app.upstream.log_upstream_error", explode)
+
+        async def raise_502(*_args, **_kwargs):
+            raise _status_error(502, {"error": {"access_token": S}})
+
+        with patch("app.upstream._client") as mock_client:
+            mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+            resp = await client.post(
+                "/v1/complete",
+                json={
+                    "project": "cfo-autopilot",
+                    "task_type": "extraction",
+                    "system": "system",
+                    "prompt": "p",
+                    "max_tokens": 16,
+                },
+                headers=AUTH_HEADERS,
+            )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
+        assert S not in resp.text
+
+    @pytest.mark.asyncio
+    async def test_stream_502_logs_redacted_body(self, client, caplog):
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _status_error(502, payload)
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                async with client.stream(
+                    "POST",
+                    "/v1/complete/stream",
+                    json={
+                        "project": "grill",
+                        "task_type": "chat",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                        "request_id": "req-stream-502",
+                    },
+                    headers=AUTH_HEADERS,
+                ) as resp:
+                    assert resp.status_code == 200
+                    streamed = "".join([chunk async for chunk in resp.aiter_text()])
+
+        assert '"error_code": "MODEL_UNAVAILABLE"' in streamed
+        assert S not in streamed
+        assert S not in caplog.text
+        attempts = _attempt_entries(caplog)
+        assert attempts
+        assert attempts[0][0] == logging.WARNING
+        assert attempts[0][1]["request_id"] == "req-stream-502"
+        assert _upstream_entries(caplog)
