@@ -289,8 +289,12 @@ def _remember_failure(
     """Сбор и запись лога не должны превращать 502 для клиента в 500."""
     try:
         failure = _capture_failure(exc, model, started, status_code)
-    except Exception:
-        logger.exception("Не удалось подготовить запись об ошибке апстрима")
+    except Exception as log_exc:
+        # Без exc_info и без str: иначе в traceback попадает тело апстрима.
+        logger.error(
+            "Не удалось подготовить запись об ошибке апстрима (%s)",
+            type(log_exc).__name__,
+        )
         return None
     if _is_attempt_failure(exc, status_code):
         try:
@@ -302,8 +306,11 @@ def _remember_failure(
                 upstream_max_tokens=upstream_max_tokens,
                 failure=failure,
             )
-        except Exception:
-            logger.exception("Не удалось записать лог попытки апстрима")
+        except Exception as log_exc:
+            logger.error(
+                "Не удалось записать лог попытки апстрима (%s)",
+                type(log_exc).__name__,
+            )
     return failure
 
 
@@ -328,8 +335,11 @@ def _log_exhausted(
             upstream_latency_ms=failure.upstream_latency_ms,
             provider_request_id=failure.provider_request_id,
         )
-    except Exception:
-        logger.exception("Не удалось записать итоговый лог ошибки апстрима")
+    except Exception as log_exc:
+        logger.error(
+            "Не удалось записать итоговый лог ошибки апстрима (%s)",
+            type(log_exc).__name__,
+        )
 
 
 async def complete(

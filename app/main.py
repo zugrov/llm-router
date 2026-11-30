@@ -129,8 +129,13 @@ async def _safe_log(
             status=status_value,
             latency_ms=latency_ms,
         )
-    except Exception:
-        logger.exception("Не удалось записать request_log (request_id=%s)", request_id)
+    except Exception as exc:
+        # Без traceback: он сцеплен с ошибкой апстрима и может содержать её тело.
+        logger.error(
+            "Не удалось записать request_log (request_id=%s, %s)",
+            request_id,
+            type(exc).__name__,
+        )
 
 
 @app.get("/health")
@@ -313,8 +318,12 @@ async def v1_complete_stream(
                     return
                 if chunk.delta:
                     yield _sse({"request_id": request_id, "delta": chunk.delta})
-        except Exception:
-            logger.exception("Необработанная ошибка в event_source (request_id=%s)", request_id)
+        except Exception as exc:
+            logger.error(
+                "Необработанная ошибка в event_source (request_id=%s, %s)",
+                request_id,
+                type(exc).__name__,
+            )
             yield _sse({"request_id": request_id, "error": True, "error_code": "STREAM_INTERRUPTED"})
 
     return StreamingResponse(

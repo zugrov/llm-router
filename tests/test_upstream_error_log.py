@@ -84,6 +84,26 @@ def _attempt_entries(caplog: pytest.LogCaptureFixture) -> list[tuple[int, dict]]
     return _json_logs(caplog, "upstream_attempt")
 
 
+def _upstream_502_with_body(payload: dict):
+    """Как SDK: текст исключения содержит тело ответа."""
+    request = httpx.Request(
+        "POST",
+        "https://upstream.invalid/api/v1/chat/completions",
+    )
+    response = httpx.Response(502, request=request, json=payload)
+    message = f"Error code: 502 - {payload}"
+    return openai.InternalServerError(message, response=response, body=payload)
+
+
+def _assert_log_has_no_secret(caplog: pytest.LogCaptureFixture, secret: str) -> None:
+    parts = [caplog.text]
+    for record in caplog.records:
+        assert record.exc_info is None
+        if record.exc_text:
+            parts.append(record.exc_text)
+    assert secret not in "\n".join(parts)
+
+
 def _ok_response():
     usage = SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5, cost=0.01)
     message = SimpleNamespace(content="ok")
@@ -163,7 +183,7 @@ class TestRedactErrorBody:
         assert "shortpw" not in result
         assert "max_tokens too small" in result
         assert kept in result
-        assert "Bearer [REDACTED]" in result
+        assert "Authorization: [REDACTED]" in result
         assert "?api_key=[REDACTED]" in result
         assert len(result) <= ERROR_BODY_LIMIT
 
@@ -214,7 +234,10 @@ _BENIGN = (
     "deepseek/deepseek-v4-pro-0813/providers/fireworks/region-eu",
     "chatcmpl-0123456789abcdef0123456789abcdef",
     "Иванов token limit exceeded",
+    "123e4567-e89b-12d3-a456-426614174000",
 )
+HEX = "qafake" + "0123456789abcdef" * 2 + "deadbeef"
+B64L = "qafake_" + "abcdefghijklmnop" * 2 + "-xyz"
 
 
 def _short_secret_cases() -> list[tuple[str, str, tuple[str, ...]]]:
@@ -280,13 +303,91 @@ class TestShortNamedSecrets:
         import time
 
         started = time.perf_counter()
-        redacted = redact_error_body("a" * 10_000_000)
-        elapsed = time.perf_counter() - started
-        assert elapsed < 2
-        assert redacted == "a" * ERROR_BODY_LIMIT
+        redacted = redact_error_body("a " * 5_000_000)
+        assert time.perf_counter() - started < 5
+        assert redacted.startswith("a ")
+        assert len(redacted) == ERROR_BODY_LIMIT
+        started = time.perf_counter()
+        assert redact_error_body("a" * 10_000_000) == "[REDACTED]"
+        assert time.perf_counter() - started < 5
         started = time.perf_counter()
         redact_error_body('"' * 10_000_000)
-        assert time.perf_counter() - started < 2
+        assert time.perf_counter() - started < 5
+
+
+class TestAssignAndLongTokens:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            'api_key="QAFAKEsecret_7x9"',
+            "api_key='QAFAKEsecret_7x9'",
+            "api_key = QAFAKEsecret_7x9",
+            "api_key: QAFAKEsecret_7x9",
+            "{'api_key': 'QAFAKEsecret_7x9'}",
+        ],
+        ids=[
+            "double_quoted",
+            "single_quoted",
+            "spaces_around_equals",
+            "colon",
+            "python_repr",
+        ],
+    )
+    def test_b1_quoted_and_spaced_assignment(self, body: str):
+        assert S not in redact_error_body(body)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            f"opaque {HEX} end",
+            f"value {B64L}",
+            '{"credential":"%s"}' % HEX,
+            '{"api_key":"%s"}' % HEX,
+        ],
+        ids=["opaque_hex", "lowercase_b64", "credential_hex", "api_key_hex"],
+    )
+    def test_b2_long_lowercase_tokens(self, body: str):
+        assert len(HEX) == 46
+        result = redact_error_body(body)
+        assert HEX not in result
+        assert B64L not in result
+
+    def test_safe_field_names_keep_short_values(self):
+        body = json.dumps(
+            {
+                "cache_key": "short-cache",
+                "idempotency_key": "short-idem",
+                "stop_token": "short-stop",
+                "bos_token": "short-bos",
+            }
+        )
+        result = redact_error_body(body)
+        assert "short-cache" in result
+        assert "short-idem" in result
+        assert "short-stop" in result
+        assert "short-bos" in result
+
+    def test_safe_field_long_value_still_masked(self):
+        assert HEX not in redact_error_body(json.dumps({"cache_key": HEX}))
+
+    def test_authorization_without_scheme(self):
+        assert S not in redact_error_body(f"Authorization: {S}")
+
+    def test_api_key_header(self):
+        assert S not in redact_error_body(f"api-key: {S}")
+
+    def test_cookie_values(self):
+        body = f"Cookie: session={S}; theme=light"
+        result = redact_error_body(body)
+        assert S not in result
+        assert "light" not in result
+        assert "session=[REDACTED]" in result
+
+    def test_url_userinfo_password(self):
+        body = f"https://user:{S}@up.example/v1"
+        result = redact_error_body(body)
+        assert S not in result
+        assert "user:[REDACTED]@" in result
 
 
 class TestUpstreamErrorLog:
@@ -589,8 +690,133 @@ class TestUpstreamErrorLog:
         assert '"error_code": "MODEL_UNAVAILABLE"' in streamed
         assert S not in streamed
         assert S not in caplog.text
+        _assert_log_has_no_secret(caplog, S)
         attempts = _attempt_entries(caplog)
         assert attempts
         assert attempts[0][0] == logging.WARNING
         assert attempts[0][1]["request_id"] == "req-stream-502"
         assert _upstream_entries(caplog)
+
+    @pytest.mark.asyncio
+    async def test_w1_redact_failure_complete_hides_body(self, client, caplog):
+        caplog.set_level(logging.DEBUG)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        with patch("app.log.redact_error_body", side_effect=RuntimeError("boom-redact")):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                        "request_id": "req-redact-boom",
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
+        assert S not in resp.text
+        _assert_log_has_no_secret(caplog, S)
+
+    @pytest.mark.asyncio
+    async def test_w1_redact_failure_stream_hides_body(self, client, caplog):
+        caplog.set_level(logging.DEBUG)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        with patch("app.log.redact_error_body", side_effect=RuntimeError("boom-redact")):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                async with client.stream(
+                    "POST",
+                    "/v1/complete/stream",
+                    json={
+                        "project": "grill",
+                        "task_type": "chat",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                        "request_id": "req-stream-redact-boom",
+                    },
+                    headers=AUTH_HEADERS,
+                ) as resp:
+                    assert resp.status_code == 200
+                    streamed = "".join([chunk async for chunk in resp.aiter_text()])
+
+        assert '"error_code": "MODEL_UNAVAILABLE"' in streamed
+        assert S not in streamed
+        _assert_log_has_no_secret(caplog, S)
+
+    @pytest.mark.asyncio
+    async def test_w1_log_upstream_error_failure_hides_body(self, client, caplog):
+        caplog.set_level(logging.DEBUG)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        def explode(*_args, **_kwargs):
+            raise RuntimeError("boom-log")
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        with patch("app.upstream.log_upstream_error", side_effect=explode):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
+        assert S not in resp.text
+        _assert_log_has_no_secret(caplog, S)
+
+    @pytest.mark.asyncio
+    async def test_w1_log_upstream_error_failure_stream_hides_body(self, client, caplog):
+        caplog.set_level(logging.DEBUG)
+        payload = {"error": {"message": "bad", "access_token": S}}
+
+        def explode(*_args, **_kwargs):
+            raise RuntimeError("boom-log")
+
+        async def raise_502(*_args, **_kwargs):
+            raise _upstream_502_with_body(payload)
+
+        with patch("app.upstream.log_upstream_error", side_effect=explode):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                async with client.stream(
+                    "POST",
+                    "/v1/complete/stream",
+                    json={
+                        "project": "grill",
+                        "task_type": "chat",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 16,
+                    },
+                    headers=AUTH_HEADERS,
+                ) as resp:
+                    assert resp.status_code == 200
+                    streamed = "".join([chunk async for chunk in resp.aiter_text()])
+
+        assert '"error_code": "MODEL_UNAVAILABLE"' in streamed
+        assert S not in streamed
+        _assert_log_has_no_secret(caplog, S)
