@@ -1,0 +1,319 @@
+"""Структурный лог ошибки апстрима: маскирование тела и одна запись при 502.
+
+Сеть не используется: провайдер замокан, в теле только заведомо фиктивные строки.
+"""
+import json
+import logging
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import openai
+import pytest
+
+from app.config import get_settings
+from app.log import ERROR_BODY_LIMIT, redact_error_body
+from app.routing import resolve_models
+from .conftest import AUTH_HEADERS
+
+# Заведомо фиктивные значения. Ни одно не является настоящим ключом.
+FAKE_SK = "sk-FAKEKEY-UPSTREAM-0000000000000000"
+FAKE_SK_SHORT = "sk-fake-short"
+FAKE_BEARER = "short-fake-bearer"
+FAKE_QUERY = "fakequery-apikey-0000000000000000"
+FAKE_JSON_TOKEN = "fake-json-token-000000000000"
+FAKE_PASSWORD = "fake-password-000000000000"
+FAKE_APIKEY = "fake-apikey-value-000000000000"
+FAKE_UPPER_KEY = "fake-upper-key-0000"
+FAKE_QUERY_PASSWORD = "zz-pw-sentinel"
+LONG_TOKEN = "Abcd1234EFGH5678" * 4
+PROMPT = "СЕКРЕТНЫЙ_ТЕКСТ_КОТОРОГО_НЕ_ДОЛЖНО_БЫТЬ_В_ЛОГАХ"
+PROVIDER_REQUEST_ID = "fake-req-00000000-0000-0000-0000-000000000016"
+
+_LOG_FIELDS = {
+    "event",
+    "request_id",
+    "provider_request_id",
+    "upstream_status",
+    "error_body",
+    "model",
+    "max_tokens",
+    "task_type",
+    "upstream_latency_ms",
+}
+
+
+def _secrets() -> list[str]:
+    settings = get_settings()
+    return [
+        FAKE_SK,
+        FAKE_SK_SHORT,
+        FAKE_BEARER,
+        FAKE_QUERY,
+        FAKE_JSON_TOKEN,
+        FAKE_PASSWORD,
+        FAKE_APIKEY,
+        FAKE_UPPER_KEY,
+        FAKE_QUERY_PASSWORD,
+        LONG_TOKEN,
+        settings.routerai_api_key,
+        settings.internal_secret,
+    ]
+
+
+def _upstream_entries(caplog: pytest.LogCaptureFixture) -> list[dict]:
+    entries = []
+    for record in caplog.records:
+        if record.name != "llm_router":
+            continue
+        message = record.getMessage()
+        if '"event": "upstream_error"' not in message:
+            continue
+        entries.append(json.loads(message))
+    return entries
+
+
+def _status_error(status_code: int, payload: dict, headers: dict | None = None):
+    request = httpx.Request(
+        "POST",
+        "https://upstream.invalid/api/v1/chat/completions",
+    )
+    response = httpx.Response(
+        status_code,
+        request=request,
+        json=payload,
+        headers=headers or {},
+    )
+    if status_code == 400:
+        return openai.BadRequestError("bad request", response=response, body=payload)
+    return openai.APIStatusError("upstream failed", response=response, body=payload)
+
+
+def _provider_payload() -> dict:
+    return {
+        "message": "provider returned bad gateway, max_tokens too small",
+        "api_key": FAKE_SK,
+        "apikey": FAKE_APIKEY,
+        "token": FAKE_JSON_TOKEN,
+        "authorization": f"Bearer {FAKE_BEARER}",
+        "password": FAKE_PASSWORD,
+        "API_KEY": FAKE_UPPER_KEY,
+        "echo_router_key": get_settings().routerai_api_key,
+        "echo_internal": get_settings().internal_secret,
+        "debug_url": (
+            "https://upstream.invalid/v1"
+            f"?api_key={FAKE_QUERY}&token=shortpw&password={FAKE_QUERY_PASSWORD}"
+        ),
+        "blob": LONG_TOKEN,
+        "also": FAKE_SK_SHORT,
+        "padding": "pad " * 200,
+    }
+
+
+class TestRedactErrorBody:
+    def test_masks_bearer_sk_json_query_and_long_tokens(self):
+        kept = "a1" * 15 + "b"
+        assert len(kept) == 31
+        assert len(LONG_TOKEN) == 64
+        body = "\n".join(
+            [
+                "provider failed, max_tokens too small",
+                f"Authorization: Bearer {FAKE_BEARER}",
+                f"loose {FAKE_SK} and {FAKE_SK_SHORT}",
+                json.dumps(
+                    {
+                        "api_key": FAKE_SK,
+                        "apikey": FAKE_APIKEY,
+                        "token": FAKE_JSON_TOKEN,
+                        "authorization": f"Bearer {FAKE_BEARER}",
+                        "password": FAKE_PASSWORD,
+                        "API_KEY": FAKE_UPPER_KEY,
+                    },
+                    ensure_ascii=False,
+                ),
+                (
+                    "https://upstream.invalid/v1"
+                    f"?api_key={FAKE_QUERY}&token=shortpw&password={FAKE_QUERY_PASSWORD}"
+                ),
+                f"blob {LONG_TOKEN} kept {kept}",
+            ]
+        )
+        result = redact_error_body(body)
+
+        for secret in _secrets():
+            assert secret not in result, secret
+        assert "shortpw" not in result
+        assert "max_tokens too small" in result
+        assert kept in result
+        assert "Bearer [REDACTED]" in result
+        assert "?api_key=[REDACTED]" in result
+        assert len(result) <= ERROR_BODY_LIMIT
+
+    def test_masks_secrets_known_from_config(self):
+        settings = get_settings()
+        assert len(settings.internal_secret) >= 8
+        body = (
+            f"echo {settings.routerai_api_key} and {settings.internal_secret} end"
+        )
+        result = redact_error_body(body)
+        assert settings.routerai_api_key not in result
+        assert settings.internal_secret not in result
+        assert result.count("[REDACTED]") >= 2
+
+    def test_truncates_to_limit(self):
+        exact = "err " * (ERROR_BODY_LIMIT // 4)
+        assert len(exact) == ERROR_BODY_LIMIT
+        assert redact_error_body(exact) == exact
+
+        longer = exact + "Z"
+        result = redact_error_body(longer)
+        assert result == exact
+        assert len(result) == ERROR_BODY_LIMIT
+        assert "Z" not in result
+
+    def test_masks_secret_before_truncation(self):
+        # Секрет из конфига не попадает под другие правила (не sk-, короче 32).
+        # Он начинается до границы обрезки и заканчивается после неё: если обрезать
+        # раньше маскирования, префикс остался бы в логе.
+        secret = get_settings().internal_secret
+        prefix = "err " * 122
+        assert len(prefix) == 488
+        body = prefix + secret + (" tail" * 40)
+        assert body.find(secret) == 488
+        assert body.find(secret) + len(secret) > ERROR_BODY_LIMIT
+
+        result = redact_error_body(body)
+        assert secret not in result
+        assert "test-interna" not in result
+        assert len(result) <= ERROR_BODY_LIMIT
+
+
+class TestUpstreamErrorLog:
+    @pytest.mark.asyncio
+    async def test_provider_502_logs_fields_without_secrets(self, client, caplog):
+        pair = resolve_models("extraction")
+        assert pair is not None
+
+        async def raise_502(*_args, **_kwargs):
+            raise _status_error(
+                502,
+                _provider_payload(),
+                headers={"request-id": PROVIDER_REQUEST_ID},
+            )
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_502)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": PROMPT,
+                        "max_tokens": 16,
+                        "request_id": "req-max-tokens-16",
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"] == {
+            "request_id": "req-max-tokens-16",
+            "error_code": "MODEL_UNAVAILABLE",
+        }
+        assert "max_tokens too small" not in resp.text
+        calls = mock_client.chat.completions.create.call_args_list
+        assert [call.kwargs["model"] for call in calls] == [pair.primary, pair.fallback]
+        assert calls[-1].kwargs["max_tokens"] == 16 + get_settings().reasoning_token_buffer
+
+        entries = _upstream_entries(caplog)
+        assert len(entries) == 1
+        entry = entries[0]
+        assert set(entry) == _LOG_FIELDS
+        assert entry["event"] == "upstream_error"
+        assert entry["request_id"] == "req-max-tokens-16"
+        assert entry["provider_request_id"] == PROVIDER_REQUEST_ID
+        assert entry["upstream_status"] == 502
+        assert entry["model"] == pair.fallback
+        assert entry["max_tokens"] == 16
+        assert entry["task_type"] == "extraction"
+        assert isinstance(entry["upstream_latency_ms"], int)
+        assert entry["upstream_latency_ms"] >= 0
+        assert "max_tokens too small" in entry["error_body"]
+        assert len(entry["error_body"]) <= ERROR_BODY_LIMIT
+
+        for secret in _secrets() + [PROMPT, AUTH_HEADERS["X-Internal-Secret"]]:
+            assert secret not in caplog.text, secret
+            assert secret not in resp.text, secret
+
+    @pytest.mark.asyncio
+    async def test_network_error_logs_error_type(self, client, caplog):
+        pair = resolve_models("extraction")
+        assert pair is not None
+
+        def raise_timeout(*_args, **_kwargs):
+            request = httpx.Request(
+                "POST",
+                "https://upstream.invalid/api/v1/chat/completions",
+            )
+            raise openai.APITimeoutError(request=request)
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_timeout)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": "p",
+                        "max_tokens": 256,
+                        "request_id": "req-timeout",
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["error_code"] == "MODEL_UNAVAILABLE"
+        # primary дважды (сетевой retry) и один fallback — в логе всё равно одна запись.
+        assert mock_client.chat.completions.create.call_count == 3
+        entries = _upstream_entries(caplog)
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry["upstream_status"] == "APITimeoutError"
+        assert entry["provider_request_id"] is None
+        assert entry["max_tokens"] == 256
+        assert entry["task_type"] == "extraction"
+        assert entry["model"] == pair.fallback
+        assert entry["request_id"] == "req-timeout"
+        assert entry["error_body"] == "Request timed out."
+        assert isinstance(entry["upstream_latency_ms"], int)
+
+    @pytest.mark.asyncio
+    async def test_client_error_does_not_log_upstream_body(self, client, caplog):
+        async def raise_400(*_args, **_kwargs):
+            raise _status_error(400, {"error": {"api_key": FAKE_SK, "message": "bad"}})
+
+        with caplog.at_level(logging.DEBUG):
+            with patch("app.upstream._client") as mock_client:
+                mock_client.chat.completions.create = AsyncMock(side_effect=raise_400)
+                resp = await client.post(
+                    "/v1/complete",
+                    json={
+                        "project": "cfo-autopilot",
+                        "task_type": "extraction",
+                        "system": "system",
+                        "prompt": PROMPT,
+                        "max_tokens": 16,
+                    },
+                    headers=AUTH_HEADERS,
+                )
+
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error_code"] == "INVALID_REQUEST"
+        assert mock_client.chat.completions.create.call_count == 1
+        assert _upstream_entries(caplog) == []
+        assert FAKE_SK not in caplog.text
+        assert FAKE_SK not in resp.text
+        assert PROMPT not in caplog.text

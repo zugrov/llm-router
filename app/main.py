@@ -160,6 +160,7 @@ async def v1_complete(
             task_type=body.task_type,
             messages=body.to_messages(),
             max_tokens=body.max_tokens,
+            request_id=request_id,
         )
     except NonRetryableUpstreamError as exc:
         await _safe_log(
@@ -257,7 +258,12 @@ async def v1_complete_stream(
 
     async def event_source():
         try:
-            async for chunk in stream_complete(body.task_type, messages, body.max_tokens):
+            async for chunk in stream_complete(
+                body.task_type,
+                messages,
+                body.max_tokens,
+                request_id=request_id,
+            ):
                 if chunk.error is not None:
                     await _safe_log(
                         request_id=request_id,

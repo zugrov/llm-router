@@ -1,14 +1,52 @@
 """
-Логирование запросов в request_log. Пишем только метаданные — без сырого prompt/response,
-без X-Internal-Secret и без ROUTERAI_API_KEY. Схема таблицы — db/init.sql.
+Логирование запросов в request_log и одна структурная запись об ошибке апстрима.
+
+В request_log — только метаданные, без сырого prompt/response, без X-Internal-Secret
+и без ROUTERAI_API_KEY. Схема таблицы — db/init.sql.
+
+Когда попытки исчерпаны, в логгер llm_router (тот же, что в app/main.py)
+пишется одна JSON-строка: статус апстрима или тип сетевой ошибки, обрезанное
+тело без секретов, модель, max_tokens, task_type, время ответа и request id.
+Для POST /v1/complete это ответ 502, для стрима — событие MODEL_UNAVAILABLE.
 """
 from __future__ import annotations
 
+import json
+import logging
+import re
 import uuid
 
 from sqlalchemy import text
+from sqlalchemy.engine.url import make_url
 
+from app.config import get_settings
 from app.db import async_session
+
+logger = logging.getLogger("llm_router")
+
+# Тело ошибки в логе: после маскирования секретов оставляем не больше этого.
+ERROR_BODY_LIMIT = 500
+REDACTED = "[REDACTED]"
+
+# Короче этого порога секрет из конфига не вырезаем подстрокой: иначе значение
+# вроде пароля "test" замаскирует обычные слова в тексте ошибки.
+_MIN_CONFIG_SECRET_LENGTH = 8
+
+_SECRET_FIELD = "api_key|apikey|token|authorization|password"
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}")
+_JSON_SECRET_RE = re.compile(
+    rf'"(?P<key>{_SECRET_FIELD})"\s*:\s*"(?:[^"\\]|\\.)*"',
+    re.IGNORECASE,
+)
+_QUERY_SECRET_RE = re.compile(
+    "(?i)([?&](?:" + _SECRET_FIELD + ")=)[^&#\\s\"']+"
+)
+# Длинный токен без пробелов: hex, base64, url-safe ключи. Порог 32 — типичная
+# длина сырого секрета; более короткие слова и слаги моделей не трогаем.
+_LONG_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"
+)
 
 
 async def log_request(
@@ -56,3 +94,96 @@ async def log_request(
             },
         )
         await session.commit()
+
+
+def _config_secrets() -> list[str]:
+    """Значения ключей, которые роутер сам знает. Длинные — первыми."""
+    settings = get_settings()
+    values = [settings.routerai_api_key, settings.internal_secret]
+    try:
+        password = make_url(settings.database_url).password
+    except Exception:
+        password = None
+    if isinstance(password, str):
+        values.append(password)
+
+    unique: list[str] = []
+    seen: set[str] = set()
+    for value in sorted(values, key=len, reverse=True):
+        if not isinstance(value, str) or len(value) < _MIN_CONFIG_SECRET_LENGTH:
+            continue
+        if value in seen:
+            continue
+        seen.add(value)
+        unique.append(value)
+    return unique
+
+
+def _mask_json_secret(match: re.Match[str]) -> str:
+    return f'"{match.group("key")}": "{REDACTED}"'
+
+
+def _mask_query_secret(match: re.Match[str]) -> str:
+    return f"{match.group(1)}{REDACTED}"
+
+
+def redact_error_body(body: str, *, limit: int = ERROR_BODY_LIMIT) -> str:
+    """Маскирует секреты в тексте ошибки и обрезает результат до limit символов.
+
+    Сначала секреты, потом обрезка: иначе ключ на границе limit остался бы префиксом.
+    """
+    if not body:
+        return ""
+
+    redacted = body
+    for secret in _config_secrets():
+        redacted = redacted.replace(secret, REDACTED)
+    redacted = _BEARER_RE.sub(f"Bearer {REDACTED}", redacted)
+    redacted = _SK_RE.sub(REDACTED, redacted)
+    redacted = _JSON_SECRET_RE.sub(_mask_json_secret, redacted)
+    redacted = _QUERY_SECRET_RE.sub(_mask_query_secret, redacted)
+    redacted = _LONG_KEY_RE.sub(REDACTED, redacted)
+    if len(redacted) > limit:
+        return redacted[:limit]
+    return redacted
+
+
+def _redact_provider_request_id(value: str | None) -> str | None:
+    """Id из заголовка нужен целиком. Вырезаем только секреты, известные из конфига."""
+    if not value:
+        return None
+    redacted = value
+    for secret in _config_secrets():
+        redacted = redacted.replace(secret, REDACTED)
+    return redacted
+
+
+def log_upstream_error(
+    *,
+    request_id: str | None,
+    task_type: str,
+    model: str | None,
+    max_tokens: int | None,
+    upstream_status: int | str | None,
+    error_body: str,
+    upstream_latency_ms: int | None,
+    provider_request_id: str | None,
+) -> None:
+    """Одна JSON-строка в логгер llm_router. Не бросает исключений наружу."""
+    try:
+        if not request_id:
+            request_id = str(uuid.uuid4())
+        payload = {
+            "event": "upstream_error",
+            "request_id": request_id,
+            "provider_request_id": _redact_provider_request_id(provider_request_id),
+            "upstream_status": upstream_status,
+            "error_body": redact_error_body(error_body),
+            "model": model,
+            "max_tokens": max_tokens,
+            "task_type": task_type,
+            "upstream_latency_ms": upstream_latency_ms,
+        }
+        logger.error("%s", json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        logger.exception("Не удалось записать структурный лог ошибки апстрима")
